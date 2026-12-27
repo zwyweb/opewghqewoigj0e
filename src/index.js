@@ -64,35 +64,22 @@ async function word(q) {
   return reply({ ...info, syn: syn || [], ant: ant || [] }, ttl);
 }
 
-// MyMemory принимает до 500 байт, длинный текст режем по словам
-function chunks(text, max = 450) {
-  const size = s => new TextEncoder().encode(s).length;
-  const out = [];
-  let cur = '';
-  for (let w of text.split(/\s+/).filter(Boolean)) {
-    while (size(w) > max) {
-      const part = Array.from(w).slice(0, 100).join('');
-      if (cur) { out.push(cur); cur = ''; }
-      out.push(part);
-      w = w.slice(part.length);
-    }
-    const next = cur ? cur + ' ' + w : w;
-    if (size(next) > max) { out.push(cur); cur = w; } else cur = next;
-  }
-  if (cur) out.push(cur);
+const NAMES = { en: 'English', ru: 'Russian', uk: 'Ukrainian' };
+
+async function viaLLM(env, text, from, to) {
+  const single = !/\s/.test(text);
+  const system = single
+    ? `You are a bilingual ${NAMES[from]}-${NAMES[to]} dictionary. Give the most common standard dictionary translations of the word, most frequent meaning first, at most 5, comma separated, lowercase. Never transliterate, avoid slang. Output only the translations.`
+    : `Translate from ${NAMES[from]} to ${NAMES[to]}. Keep the meaning, gender and register exact. It may be a dictionary definition. Output only the translation.`;
+  const r = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
+    messages: [{ role: 'system', content: system }, { role: 'user', content: text }],
+    temperature: 0,
+    max_completion_tokens: 1500,
+    chat_template_kwargs: { enable_thinking: false }
+  });
+  const out = (r?.choices?.[0]?.message?.content || r?.response || '').trim();
+  if (!out) throw new Error('llm');
   return out;
-}
-
-async function viaAI(env, text, from, to) {
-  const r = await env.AI.run('@cf/meta/m2m100-1.2b', { text, source_lang: from, target_lang: to });
-  if (!r?.translated_text) throw new Error('ai');
-  return r.translated_text;
-}
-
-async function viaMyMemory(text, from, to) {
-  const d = await getJSON(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${from}|${to}`);
-  if (Number(d.responseStatus) !== 200) throw new Error('mymemory');
-  return d.responseData.translatedText;
 }
 
 async function translate(env, params) {
@@ -100,12 +87,14 @@ async function translate(env, params) {
   const from = params.get('from'), to = params.get('to');
   const ok = l => l === 'en' || LANGS.includes(l);
   if (!text || text.length > 2000 || !ok(from) || !ok(to) || from === to) return reply({ error: 'bad_request' }, 0, 400);
-  // одно слово: сначала MyMemory; фразы: сначала Workers AI. Второй сервис запасной
-  const mm = p => viaMyMemory(p, from, to), ai = p => viaAI(env, p, from, to);
-  const [first, second] = /\s/.test(text) ? [ai, mm] : [mm, ai];
-  // куски переводятся параллельно
-  const parts = await Promise.all(chunks(text).map(p => first(p).catch(() => second(p))));
-  return reply({ text: parts.join(' ') }, 30 * DAY);
+  try {
+    return reply({ text: await viaLLM(env, text, from, to) }, 7 * DAY);
+  } catch (e) {
+    console.log('llm failed', e.message);
+    // запасной переводчик хуже, поэтому его ответ кэшируем ненадолго
+    const r = await env.AI.run('@cf/meta/m2m100-1.2b', { text, source_lang: from, target_lang: to });
+    return reply({ text: r.translated_text }, 60);
+  }
 }
 
 async function audio(params) {
